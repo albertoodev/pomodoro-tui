@@ -1,0 +1,16 @@
+# waybar-pomodoro configuration
+
+# Work session duration in minutes
+work_duration = 25
+
+# Short rest duration in minutes
+rest_duration = 5
+
+# Long break duration in minutes
+long_break_duration = 15
+
+# Number of work sessions before a long break
+sessions_before_long_break = 4
+
+# Send desktop notifications via notify-send
+notifications = true

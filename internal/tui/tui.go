@@ -1,4 +1,4 @@
-package main
+package tui
 
 import (
 	"fmt"
@@ -10,17 +10,19 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"waybar-pomodoro/internal/config"
+	"waybar-pomodoro/internal/store"
 )
 
 var (
-	// Colors (Terminal ANSI)
 	red     = lipgloss.Color("1")
 	green   = lipgloss.Color("2")
 	blue    = lipgloss.Color("4")
+	cyan    = lipgloss.Color("6")
 	magenta = lipgloss.Color("5")
 	gray    = lipgloss.Color("8")
 
-	// Bold, Thick Block Font (5 rows) - Standard for beautiful terminal clocks
 	bigFont = map[rune][]string{
 		'0': {"██████", "██  ██", "██  ██", "██  ██", "██████"},
 		'1': {"    ██", "    ██", "    ██", "    ██", "    ██"},
@@ -40,6 +42,8 @@ type tickMsg time.Time
 type keyReleaseMsg struct{}
 
 type model struct {
+	store         *store.Store
+	cfg           config.Config
 	mode          string
 	status        string
 	timeRemaining int
@@ -51,10 +55,20 @@ type model struct {
 	nativeMode    bool
 }
 
-func initialModel(native bool) model {
-	loadState()
-	loadStats()
-	return model{nativeMode: native}
+func newModel(st *store.Store, cfg config.Config, native bool) model {
+	state := st.LoadState(cfg)
+	stats := st.LoadStats()
+	today := time.Now().Format("2006-01-02")
+	return model{
+		store:         st,
+		cfg:           cfg,
+		mode:          state.Mode,
+		status:        state.Status,
+		timeRemaining: state.TimeRemaining,
+		totalSessions: stats.TotalWorkSessions,
+		todaySecs:     stats.DateStats[today],
+		nativeMode:    native,
+	}
 }
 
 func (m model) Init() tea.Cmd {
@@ -70,10 +84,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 
 	case tea.KeyMsg:
-		pid := getDaemonPID()
+		pid := m.store.GetPID()
 		s := msg.String()
 		m.activeKey = s
-		
+
 		switch s {
 		case "q", "ctrl+c":
 			return m, tea.Quit
@@ -98,8 +112,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeKey = ""
 
 	case tickMsg:
-		loadState()
-		loadStats()
+		state := m.store.LoadState(m.cfg)
+		stats := m.store.LoadStats()
 		today := time.Now().Format("2006-01-02")
 		m.mode = state.Mode
 		m.status = state.Status
@@ -114,32 +128,63 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m model) themeColor() lipgloss.Color {
+	if m.status == "paused" {
+		return red
+	}
+	switch m.mode {
+	case "rest":
+		return blue
+	case "long-break":
+		return cyan
+	default:
+		return green
+	}
+}
+
+func (m model) sessionDuration() int {
+	switch m.mode {
+	case "rest":
+		return m.cfg.RestDuration * 60
+	case "long-break":
+		return m.cfg.LongBreakDuration * 60
+	default:
+		return m.cfg.WorkDuration * 60
+	}
+}
+
+func (m model) headerLabel() string {
+	switch m.mode {
+	case "rest":
+		return "REST"
+	case "long-break":
+		return "LONG BREAK"
+	default:
+		return "WORK"
+	}
+}
+
 func (m model) View() string {
 	if m.width == 0 || m.height == 0 {
 		return "Initializing..."
 	}
 
-	themeColor := green
-	if m.mode == "rest" { themeColor = blue }
-	if m.status == "paused" { themeColor = red }
-
+	color := m.themeColor()
 	minutes := m.timeRemaining / 60
 	seconds := m.timeRemaining % 60
 	timerStr := fmt.Sprintf("%02d:%02d", minutes, seconds)
 
-	// 1. Header
 	header := lipgloss.NewStyle().
-		Foreground(themeColor).
+		Foreground(color).
 		Bold(true).
 		BorderStyle(lipgloss.NormalBorder()).
 		BorderBottom(true).
 		MarginBottom(1).
-		Render("POMODORO SESSION: " + strings.ToUpper(m.mode))
+		Render("POMODORO SESSION: " + m.headerLabel())
 
-	// 2. Timer Content
 	var timerView string
 	if m.nativeMode {
-		timerView = lipgloss.NewStyle().Foreground(themeColor).Bold(true).Render(timerStr)
+		timerView = lipgloss.NewStyle().Foreground(color).Bold(true).Render(timerStr)
 	} else {
 		var bigRows [5]string
 		for _, r := range timerStr {
@@ -148,39 +193,41 @@ func (m model) View() string {
 				bigRows[i] += lines[i] + "  "
 			}
 		}
-		timerView = lipgloss.NewStyle().Foreground(themeColor).Bold(true).Render(strings.Join(bigRows[:], "\n"))
+		timerView = lipgloss.NewStyle().Foreground(color).Bold(true).Render(strings.Join(bigRows[:], "\n"))
 	}
 
-	// 3. Progress Bar
-	duration := WorkDuration
-	if m.mode == "rest" { duration = RestDuration }
+	duration := m.sessionDuration()
 	prog := float64(duration-m.timeRemaining) / float64(duration)
-	
-	barWidth := m.width / 2
-	if barWidth > 60 { barWidth = 60 }
-	if barWidth < 20 { barWidth = 20 }
 
+	barWidth := m.width / 2
+	if barWidth > 60 {
+		barWidth = 60
+	}
+	if barWidth < 20 {
+		barWidth = 20
+	}
 	filled := int(prog * float64(barWidth))
-	if filled > barWidth { filled = barWidth }
-	
-	bar := lipgloss.NewStyle().Foreground(themeColor).Render(strings.Repeat("━", filled)) +
+	if filled > barWidth {
+		filled = barWidth
+	}
+
+	bar := lipgloss.NewStyle().Foreground(color).Render(strings.Repeat("━", filled)) +
 		lipgloss.NewStyle().Foreground(gray).Render(strings.Repeat("─", barWidth-filled))
 	progressBar := fmt.Sprintf("\n%s  %d%%\n", bar, int(prog*100))
 
-	// 4. Stats
-	statsStr := lipgloss.NewStyle().Foreground(gray).Render(fmt.Sprintf("Today: %02d:%02d:%02d  •  Sessions: %d", 
-		m.todaySecs/3600, (m.todaySecs%3600)/60, m.todaySecs%60, m.totalSessions))
+	statsStr := lipgloss.NewStyle().Foreground(gray).Render(fmt.Sprintf(
+		"Today: %02d:%02d:%02d  •  Sessions: %d",
+		m.todaySecs/3600, (m.todaySecs%3600)/60, m.todaySecs%60, m.totalSessions,
+	))
 
-	// 5. Help / Keys with Highlights
 	keyStyle := lipgloss.NewStyle().Padding(0, 1).Foreground(gray)
-	activeKeyStyle := keyStyle.Copy().Foreground(magenta).Bold(true).Underline(true)
+	activeKeyStyle := lipgloss.NewStyle().Padding(0, 1).Foreground(magenta).Bold(true).Underline(true)
 
 	renderKey := func(key, label string) string {
-		style := keyStyle
 		if m.activeKey == key || (key == "p" && m.activeKey == " ") {
-			style = activeKeyStyle
+			return activeKeyStyle.Render(label)
 		}
-		return style.Render(label)
+		return keyStyle.Render(label)
 	}
 
 	help := lipgloss.JoinHorizontal(lipgloss.Center,
@@ -190,7 +237,6 @@ func (m model) View() string {
 		renderKey("q", "[Q] QUIT"),
 	)
 
-	// Assembly
 	content := lipgloss.JoinVertical(lipgloss.Center,
 		header,
 		timerView,
@@ -203,17 +249,15 @@ func (m model) View() string {
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, content)
 }
 
-func runTUI(native bool) {
-	// Ignore signals meant for the daemon
+func Run(st *store.Store, cfg config.Config, native bool) {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGHUP)
 	go func() {
 		for range sigs {
-			// Do nothing
 		}
 	}()
 
-	p := tea.NewProgram(initialModel(native), tea.WithAltScreen())
+	p := tea.NewProgram(newModel(st, cfg, native), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Printf("Error: %v", err)
 		os.Exit(1)
